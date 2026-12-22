@@ -7,6 +7,7 @@ import json
 import hmac
 import html
 import secrets
+import uuid
 import requests
 
 from urllib.parse import urlparse, urlencode
@@ -22,7 +23,68 @@ except ImportError:
 app = Flask(__name__)
 
 
-BOT_ID = "6d565443490b4bc5bf6257c106"
+# The bot must be created in the main chat below (dev.groupme.com/bots).
+BOT_ID = os.environ.get("BOT_ID", "6d565443490b4bc5bf6257c106").strip()
+
+MAIN_GROUP_ID = "119231386"
+
+TOPICS = {
+    "119231737": "rules",
+    "119231697": "polls and voting",
+    "119231691": "question of the day",
+    "119231676": "technology",
+    "119231672": "travel and places",
+    "119231670": "sports",
+    "119231664": "food and recipes",
+    "119231660": "hair and beauty",
+    "119231655": "fashion and style",
+    "119231652": "pets and animals",
+    "119231641": "art and creativity",
+    "119231637": "books and stories",
+    "119231631": "social media",
+    "119231628": "memes and bullshit",
+    "119231624": "gaming",
+    "119231620": "movies and shows",
+    "119231614": "music and playlists",
+    "119231604": "support and advice",
+    "119231600": "daily thoughts",
+    "119231579": "picture dump",
+    "119231578": "random talk",
+    "119231493": "introductions",
+    "119231548": "announcements",
+}
+
+# Hax doesn't join casual chat here (commands and serious messages still work).
+QUIET_TOPIC_IDS = {"119231737", "119231548", "119231604"}
+
+RULES_TEXT = """RULE 01 - RESPECT EVERYONE
+No harassment, discrimination, threats, or targeting members.
+
+RULE 02 - NO SPAM
+No flooding, repeated messages, advertising other groups without permission, or excessive tagging.
+
+RULE 03 - RESPECT ADMINS
+Follow reasonable moderation decisions.
+
+RULE 04 - NO POLITICS
+Keep politics out of chat.
+
+RULE 05 - NO NUDES
+DM it if you must, don't post it.
+
+CONSEQUENCES
+3 warnings, then temporary removal/restriction, removal for serious or repeated violations, worst case a ban."""
+
+# Which topic the current thread is handling (None = main chat).
+_ctx = threading.local()
+
+
+def current_topic():
+    return getattr(_ctx, "topic_id", None)
+
+
+def conversation_of(group_id):
+    return current_topic() or group_id
 
 USE_AI = os.environ.get("USE_AI", "").strip().lower() in ("1", "true", "yes")
 
@@ -100,7 +162,7 @@ MODERATION_STATE_FILE = os.environ.get(
 
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET", "").strip()
 
-GROUPME_GROUP_ID = os.environ.get("GROUPME_GROUP_ID", "").strip()
+GROUPME_GROUP_ID = MAIN_GROUP_ID
 
 ACCOUNT_RECHECK_SECONDS = 6 * 3600
 ACCOUNT_RETRY_SECONDS = 60
@@ -155,7 +217,7 @@ IMPORTANT:
 """
 
 
-room_history = deque(maxlen=ROOM_HISTORY_LIMIT)
+room_history = defaultdict(lambda: deque(maxlen=ROOM_HISTORY_LIMIT))
 user_histories = defaultdict(lambda: deque(maxlen=USER_HISTORY_LIMIT))
 
 processed_messages = deque(maxlen=1000)
@@ -2255,7 +2317,7 @@ def add_to_history(sender_id, sender_name, message, is_hax=False):
         "time": time.time()
     }
 
-    room_history.append(entry)
+    room_history[conversation_of(MAIN_GROUP_ID)].append(entry)
 
     if not is_hax:
         user_histories[sender_id].append(entry)
@@ -2274,7 +2336,7 @@ def build_messages(sender_id, sender_name):
         )
     })
 
-    for entry in list(room_history)[-25:]:
+    for entry in list(room_history[conversation_of(MAIN_GROUP_ID)])[-25:]:
         role = "assistant" if entry["is_hax"] else "user"
 
         messages.append({
@@ -2380,7 +2442,19 @@ def get_ai_reply(messages):
     return None
 
 
+def send_to_topic(topic_id, message):
+    """Bots can't post in topics, so this posts as the admin token's account."""
+    result = groupme_admin_request(
+        "POST", f"/groups/{topic_id}/messages",
+        json={"message": {"source_guid": f"hax-{uuid.uuid4()}", "text": message[:1000]}},
+    )
+    return result is not None
+
+
 def send_groupme(message):
+    if current_topic():
+        return send_to_topic(current_topic(), message)
+
     try:
         response = requests.post(
             "https://api.groupme.com/v3/bots/post",
@@ -2576,6 +2650,8 @@ def fetch_verified_message(group_id, message_id, sender_id, text=None):
     if not group_id or not message_id or not GROUPME_ADMIN_TOKENS:
         return None
 
+    group_id = conversation_of(group_id)
+
     for attempt in range(2):
         for token in GROUPME_ADMIN_TOKENS:
             result = groupme_admin_request(
@@ -2627,6 +2703,7 @@ def delete_groupme_message(group_id, message_id):
         print("Cannot delete silenced message: no admin token is configured.")
         return False
 
+    group_id = conversation_of(group_id)
     path = f"/conversations/{group_id}/messages/{message_id}"
 
     for token in GROUPME_ADMIN_TOKENS:
@@ -2944,6 +3021,10 @@ def handle_moderation_command(data, message, sender_id, sender_name, group_id, p
     Returns True if the message was a moderation command (so the normal
     chat bot ignores it), whether or not it was allowed.
     """
+    if re.fullmatch(r"hax\s+rules", (message or "").strip(), re.IGNORECASE):
+        send_groupme(RULES_TEXT)
+        return True
+
     action, argument = parse_moderation_command(message)
 
     if not action:
@@ -3462,9 +3543,12 @@ def webhook_locked(secret):
 
 
 def handle_webhook():
-    global muted_until, last_reply_time, last_replied_to, message_counter
-
     data = request.get_json(silent=True) or {}
+    return process_message(data)
+
+
+def process_message(data):
+    global muted_until, last_reply_time, last_replied_to, message_counter
 
     if not data:
         return "", 200
@@ -3477,7 +3561,10 @@ def handle_webhook():
     sender_id = str(data.get("sender_id") or "unknown")
     sender_name = data.get("name") or "Someone"
     message_id = data.get("id")
-    group_id = str(data.get("group_id") or data.get("conversation_id") or GROUPME_GROUP_ID or "")
+    group_id = str(data.get("group_id") or "")
+
+    if group_id != MAIN_GROUP_ID:
+        return "", 200
 
     with state_lock:
         if already_processed(message_id):
@@ -3518,15 +3605,8 @@ def handle_webhook():
                   "couldn't be verified. Ignored.")
             return "", 200
 
-    if LINK_FILTER_ENABLED and message and has_disallowed_link(message):
-        admins = get_admin_user_ids(group_id)
-
-        if admins and sender_id not in admins:
-            if delete_verified_message(group_id, message_id, sender_id, "non-music link", message):
-                print(f"Removed a non-music link from {sender_name}.")
-                announce_link_removed(sender_name)
-
-            return "", 200
+    if enforce_rules(data, message, sender_id, sender_name, group_id):
+        return "", 200
 
     if not message:
         return "", 200
@@ -3587,6 +3667,9 @@ def handle_webhook():
 
     with state_lock:
         currently_muted = time.time() < muted_until
+
+    if current_topic() in QUIET_TOPIC_IDS and not serious:
+        return "", 200
 
     if currently_muted and not serious:
         print("Muted, staying quiet.")
@@ -3669,196 +3752,24 @@ print("Lockdown: "
 
 
 
-RULES_PARENT_GROUP_ID = os.environ.get("RULES_PARENT_GROUP_ID", GROUPME_GROUP_ID).strip()
-RULES_STATE_FILE = os.environ.get("RULES_STATE_FILE", "rules_enforcement_state.json").strip()
-RULES_POLL_SECONDS = max(8, int(os.environ.get("RULES_POLL_SECONDS", "12")))
-RULES_TOPIC_REFRESH_SECONDS = max(60, int(os.environ.get("RULES_TOPIC_REFRESH_SECONDS", "300")))
-RULES_FIRST_REMINDER_SECONDS = max(60, int(os.environ.get("RULES_FIRST_REMINDER_SECONDS", "300")))
-RULES_REPEAT_REMINDER_SECONDS = max(300, int(os.environ.get("RULES_REPEAT_REMINDER_SECONDS", "1800")))
-RULES_TOPIC_ID = os.environ.get("RULES_TOPIC_ID", "").strip()
-
-RULES_EXPLICIT_TOPICS = {
-    "119221904": "Bot Behavior and commands",
-    "114580368": "Introduce Yourself",
-    "114579217": "Rates",
-    "118843855": "Rules",
-    "117133291": "Workout/exercise",
-    "116180021": "DMs Open Or Closed",
-    "114579658": "Freak Topic",
-    "118067511": "The Blacklist",
-    "114579220": "Poems",
-    "114579137": "Memes",
-    "114579139": "Music",
-    "114853483": "Clipped and quotes",
-    "119217073": "Food",
-    "116515897": "Shipping for singles",
-    "119217089": "Gamer Tags",
-    "115744868": "Art",
-    "114579242": "Pets",
-    "115144331": "Venting",
-    "114579616": "Report The Weirdos",
-    "116218332": "Bars Tho",
-    "117641264": "Carssss",
-    "118307085": "Religion",
-    "116078605": "Books/reading",
-    "114579243": "Fights",
-    "119222034": "Complaints about stuff",
-}
-RULES_COMPLAINTS_TOPIC_ID = "119222034"
-RULES_COMPLAINTS_REPLY = "we're sorry we'll get to this soon"
-RULES_TOPIC_NAMES = {
-    item.strip().casefold()
-    for item in os.environ.get("RULES_TOPIC_NAMES", "rules,server rules,gc rules").split(",")
-    if item.strip()
-}
-RULES_MESSAGE_ID = os.environ.get("RULES_MESSAGE_ID", "").strip()
-RULES_NOTICE_COOLDOWN = max(15, int(os.environ.get("RULES_NOTICE_COOLDOWN", "45")))
-RULES_MAX_IMAGE_BYTES = max(1_000_000, int(os.environ.get("RULES_MAX_IMAGE_BYTES", str(12 * 1024 * 1024))))
-RULES_NSFW_THRESHOLD = min(1.0, max(0.0, float(os.environ.get("NSFW_THRESHOLD", "0.85"))))
+TOPIC_POLL_SECONDS = max(10, int(os.environ.get("RULES_POLL_SECONDS", "15")))
+RULES_MAX_IMAGE_BYTES = int(os.environ.get("RULES_MAX_IMAGE_BYTES", str(12 * 1024 * 1024)))
+RULES_NSFW_THRESHOLD = float(os.environ.get("NSFW_THRESHOLD", "0.85"))
 RULES_NSFW_MODEL = os.environ.get("NSFW_MODEL_NAME", "Falconsai/nsfw_image_detection").strip()
 RULES_NSFW_ENABLED = os.environ.get("NSFW_SCAN_ENABLED", "on").strip().lower() not in ("0", "off", "false", "no")
 RULES_POLITICS_ENABLED = os.environ.get("POLITICAL_FILTER", "on").strip().lower() not in ("0", "off", "false", "no")
 
+FLOOD_MESSAGES, FLOOD_SECONDS = 7, 10
+REPEAT_MESSAGES, REPEAT_SECONDS = 4, 60
+MAX_TAGS = 6
+
 RULES_POLITICAL_TERMS = (
     "politics", "political", "abortion", "pro-life", "pro life", "pro-choice", "pro choice",
     "democrat", "democrats", "republican", "republicans", "election", "elections",
-    "presidential election", "vote for", "voting for", "campaign", "congress", "senate",
+    "presidential election", "vote for", "voting for", "congress", "senate",
     "white house", "supreme court", "donald trump", "joe biden", "kamala harris",
     "ron desantis", "bernie sanders", "immigration policy", "gun control", "political party",
 )
-
-_rules_state_lock = threading.RLock()
-_rules_state = {
-    "seen": {},
-    "joins": {},
-    "rules_message_id": RULES_MESSAGE_ID or None,
-    "topic_ids": {},
-    "last_topic_refresh": 0,
-    "notice_times": {},
-}
-_rules_topic_cache = {}
-_rules_latest_messages = {}
-_rules_classifier = None
-_rules_classifier_lock = threading.Lock()
-_rules_poller_started = False
-
-
-def _rules_load_state():
-    global _rules_state
-    try:
-        with open(RULES_STATE_FILE, "r", encoding="utf-8") as handle:
-            loaded = json.load(handle)
-        if isinstance(loaded, dict):
-            for key in _rules_state:
-                if key in loaded:
-                    _rules_state[key] = loaded[key]
-        print("Rules enforcement state loaded.")
-    except FileNotFoundError:
-        print("No rules enforcement state yet; new join events will be tracked from deployment onward.")
-    except Exception as error:
-        print("Could not load rules enforcement state:", repr(error))
-
-
-def _rules_save_state():
-    temp_path = RULES_STATE_FILE + ".tmp"
-    try:
-        with _rules_state_lock:
-            payload = dict(_rules_state)
-            with open(temp_path, "w", encoding="utf-8") as handle:
-                json.dump(payload, handle, ensure_ascii=False, indent=2)
-            os.replace(temp_path, RULES_STATE_FILE)
-        return True
-    except Exception as error:
-        print("Could not save rules enforcement state:", repr(error))
-        try:
-            if os.path.exists(temp_path):
-                os.remove(temp_path)
-        except OSError:
-            pass
-        return False
-
-
-_rules_load_state()
-
-
-def _rules_unwrap(result):
-    if isinstance(result, dict) and "response" in result:
-        return result.get("response")
-    return result
-
-
-def _rules_fetch_messages(conversation_id, limit=100):
-    if not conversation_id:
-        return []
-    for token in GROUPME_ADMIN_TOKENS:
-        result = groupme_admin_request(
-            "GET", f"/groups/{conversation_id}/messages", token=token,
-            params={"limit": min(100, max(1, int(limit)))},
-        )
-        body = _rules_unwrap(result)
-        if isinstance(body, dict) and isinstance(body.get("messages"), list):
-            return body["messages"]
-    return []
-
-
-def _rules_extract_topics(parent_id):
-    """Discover topic/subgroup IDs. GroupMe's topics endpoint is undocumented."""
-    topics = {}
-    for token in GROUPME_ADMIN_TOKENS:
-        result = groupme_admin_request(
-            "GET", f"/groups/{parent_id}/subgroups", token=token,
-            params={"page": 1, "per_page": 100},
-        )
-        body = _rules_unwrap(result)
-        candidates = body if isinstance(body, list) else []
-        if isinstance(body, dict):
-            for key in ("subgroups", "topics", "groups", "items"):
-                if isinstance(body.get(key), list):
-                    candidates = body[key]
-                    break
-        for item in candidates:
-            if not isinstance(item, dict):
-                continue
-            topic_id = item.get("subgroup_id") or item.get("id") or item.get("group_id")
-            topic_name = item.get("subgroup_topic") or item.get("topic") or item.get("topic_name") or item.get("name") or item.get("title")
-            if topic_id:
-                topics[str(topic_id)] = str(topic_name or "GroupMe topic")
-        if topics:
-            break
-
-    for msg in _rules_fetch_messages(parent_id, 100):
-        event = msg.get("event") if isinstance(msg, dict) else None
-        if not isinstance(event, dict) or event.get("type") != "group.subgroup_created":
-            continue
-        event_data = event.get("data") or {}
-        topic_id = event_data.get("subgroup_id")
-        topic_name = event_data.get("subgroup_topic") or "GroupMe topic"
-        if topic_id:
-            topics.setdefault(str(topic_id), str(topic_name))
-    return topics
-
-
-def _rules_refresh_topics(force=False):
-    parent_id = RULES_PARENT_GROUP_ID
-    if not parent_id:
-        return {}
-    now = time.time()
-    with _rules_state_lock:
-        due = force or now - float(_rules_state.get("last_topic_refresh") or 0) >= RULES_TOPIC_REFRESH_SECONDS
-        existing = dict(_rules_state.get("topic_ids") or {})
-    if not due:
-        return existing
-    discovered = _rules_extract_topics(parent_id)
-    merged = dict(RULES_EXPLICIT_TOPICS)
-    merged.update(existing)
-    merged.update(discovered)
-    merged.update(RULES_EXPLICIT_TOPICS)
-    with _rules_state_lock:
-        _rules_state["topic_ids"] = merged
-        _rules_state["last_topic_refresh"] = now
-    _rules_save_state()
-    return merged
-
 
 def _rules_politics_match(text):
     value = (text or "").casefold()
@@ -3867,6 +3778,10 @@ def _rules_politics_match(text):
         if re.search(pattern, value):
             return term
     return None
+
+
+_rules_classifier = None
+_rules_classifier_lock = threading.Lock()
 
 
 def _rules_get_classifier():
@@ -3911,293 +3826,172 @@ def _rules_scan_image(image_url):
     return False, 0.0
 
 
-def _rules_message_warning(sender_name, conversation_name, rule):
+_recent_posts = defaultdict(lambda: deque(maxlen=20))
+warnings_given = defaultdict(int)  # resets when the service restarts
+
+
+def is_spam(sender_id, message, attachments):
     now = time.time()
-    key = f"{sender_name.casefold()}:{rule}"
-    with _rules_state_lock:
-        last = float((_rules_state.get("notice_times") or {}).get(key, 0))
-        if now - last < RULES_NOTICE_COOLDOWN:
-            return
-        _rules_state.setdefault("notice_times", {})[key] = now
-    _rules_save_state()
-    if rule == "link":
-        note = "only music-related links are allowed."
-    elif rule == "politics":
-        note = "political discussions and opinions aren't allowed here."
-    else:
-        note = "that image was removed because it appears to violate the no-NSFW rule."
-    send_groupme(f"{first_name(sender_name)}, {note} (topic: {conversation_name})")
+    with state_lock:
+        posts = _recent_posts[sender_id]
+        posts.append((now, message.casefold()))
+        burst = sum(1 for t, _ in posts if now - t < FLOOD_SECONDS)
+        repeats = sum(1 for t, x in posts
+                      if x and x == message.casefold() and now - t < REPEAT_SECONDS)
+
+    tags = sum(len(a.get("user_ids") or []) for a in attachments if a.get("type") == "mentions")
+    return burst >= FLOOD_MESSAGES or repeats >= REPEAT_MESSAGES or tags > MAX_TAGS
 
 
-def _rules_delete(conversation_id, message, reason, topic_name):
-    message_id = message.get("id")
-    if not message_id:
+def has_nsfw_image(attachments):
+    if not RULES_NSFW_ENABLED:
         return False
-    deleted = delete_groupme_message(str(conversation_id), str(message_id))
-    if deleted:
-        sender_name = str(message.get("name") or "that member")
-        _rules_message_warning(sender_name, topic_name, reason)
-        print(f"Rules moderation: removed {reason} message {message_id} from {sender_name} in {topic_name}.")
-    else:
-        print(f"Rules moderation: FAILED to remove {reason} message {message_id} in {topic_name}.")
-    return deleted
 
-
-def _rules_process_user_message(conversation_id, conversation_name, message):
-    if not isinstance(message, dict) or message.get("system"):
-        return
-    sender_type = str(message.get("sender_type") or "user").casefold()
-    if sender_type not in ("user", ""):
-        return
-    sender_id = str(message.get("user_id") or message.get("sender_id") or "")
-    if not sender_id or sender_id in ("system", "unknown"):
-        return
-    text_value = str(message.get("text") or "")
-
-    if LINK_FILTER_ENABLED and text_value and has_disallowed_link(text_value):
-        _rules_delete(conversation_id, message, "link", conversation_name)
-        return
-
-    if RULES_POLITICS_ENABLED and text_value and _rules_politics_match(text_value):
-        _rules_delete(conversation_id, message, "politics", conversation_name)
-        return
-
-    if RULES_NSFW_ENABLED:
-        attachments = message.get("attachments") or []
-        for attachment in attachments:
-            if not isinstance(attachment, dict) or attachment.get("type") != "image":
-                continue
-            image_url = attachment.get("url")
-            if not image_url:
-                continue
-            try:
-                flagged, score = _rules_scan_image(image_url)
-            except Exception as error:
-                print("Hugging Face image scan failed:", repr(error))
-                continue
-            if flagged:
-                _rules_delete(conversation_id, message, "nsfw image", conversation_name)
-                break
-
-
-def _rules_record_join_event(message):
-    event = message.get("event") if isinstance(message, dict) else None
-    if not isinstance(event, dict):
-        return
-    event_type = str(event.get("type") or "")
-    event_data = event.get("data") or {}
-    new_members = []
-    if event_type in ("membership.announce.joined", "membership.announce.rejoined"):
-        user = event_data.get("user") or {}
-        if user.get("id"):
-            new_members.append(user)
-    elif event_type == "membership.announce.added":
-        added = event_data.get("added_users") or []
-        if isinstance(added, dict):
-            added = [added]
-        if isinstance(added, list):
-            new_members.extend(item for item in added if isinstance(item, dict))
-    for user in new_members:
-        user_id = str(user.get("id") or "")
-        if not user_id:
+    for attachment in attachments:
+        if attachment.get("type") != "image" or not attachment.get("url"):
             continue
-        with _rules_state_lock:
-            joins = _rules_state.setdefault("joins", {})
-            joins.setdefault(user_id, {
-                "name": str(user.get("nickname") or user.get("name") or user_id),
-                "joined_at": time.time(),
-                "last_reminder": 0,
-                "acknowledged": False,
-            })
-        print(f"Rules onboarding: detected new member {user.get('nickname') or user_id}.")
+        try:
+            if _rules_scan_image(attachment["url"])[0]:
+                return True
+        except Exception as error:
+            print("Image scan failed:", repr(error))
 
-
-def _rules_find_rules_topic(topics):
-    if RULES_TOPIC_ID:
-        return RULES_TOPIC_ID
-    for topic_id, topic_name in topics.items():
-        if str(topic_name).strip().casefold() in RULES_TOPIC_NAMES:
-            return str(topic_id)
-    return None
-
-
-def _rules_find_rules_message(rules_topic_id):
-    messages = _rules_latest_messages.get(str(rules_topic_id)) or _rules_fetch_messages(rules_topic_id, 100)
-    if RULES_MESSAGE_ID:
-        for item in messages:
-            if str(item.get("id")) == RULES_MESSAGE_ID:
-                return item
-        for token in GROUPME_ADMIN_TOKENS:
-            result = groupme_admin_request("GET", f"/groups/{rules_topic_id}/messages/{RULES_MESSAGE_ID}", token=token)
-            body = _rules_unwrap(result)
-            if isinstance(body, dict):
-                candidate = body.get("message") if isinstance(body.get("message"), dict) else body
-                if candidate.get("id"):
-                    return candidate
-        return None
-    cached_id = _rules_state.get("rules_message_id")
-    if cached_id:
-        for item in messages:
-            if str(item.get("id")) == str(cached_id):
-                return item
-    candidates = []
-    for item in messages:
-        if not isinstance(item, dict):
-            continue
-        text_value = str(item.get("text") or "").casefold()
-        score = 0
-        if "rules" in text_value:
-            score += 3
-        if "music" in text_value and ("nsfw" in text_value or "politic" in text_value or "abortion" in text_value):
-            score += 3
-        if item.get("pinned_at"):
-            score += 5
-        if score:
-            candidates.append((score, int(item.get("created_at") or 0), item))
-    if not candidates:
-        return None
-    selected = max(candidates, key=lambda row: (row[0], row[1]))[2]
-    with _rules_state_lock:
-        _rules_state["rules_message_id"] = str(selected.get("id"))
-    _rules_save_state()
-    print("Rules acknowledgment message detected:", selected.get("id"))
-    return selected
-
-
-
-
-def _rules_send_topic_message(conversation_id, message_text):
-    """Send into a topic conversation using the authenticated GroupMe API."""
-    if not conversation_id or not GROUPME_ADMIN_TOKENS:
-        print("Topic reply skipped: missing conversation ID or admin token.")
-        return False
-    import uuid
-    payload = {"message": {"source_guid": str(uuid.uuid4()), "text": str(message_text)[:1000]}}
-    for token in GROUPME_ADMIN_TOKENS:
-        result = groupme_admin_request(
-            "POST", f"/groups/{conversation_id}/messages", token=token,
-            json=payload,
-        )
-        if result is not None:
-            print(f"Topic reply accepted for conversation {conversation_id}.")
-            return True
-    print(f"Topic reply FAILED for conversation {conversation_id}; GroupMe rejected the send request.")
     return False
 
 
-def _rules_handle_complaint(conversation_id, message):
-    if str(conversation_id) != RULES_COMPLAINTS_TOPIC_ID:
-        return
-    if not isinstance(message, dict) or message.get("system"):
-        return
-    if str(message.get("sender_type") or "user").casefold() not in ("user", ""):
-        return
-    sender_id = str(message.get("user_id") or message.get("sender_id") or "")
-    if not sender_id:
-        return
-    bot_user_id = str(get_account_id(GROUPME_ADMIN_TOKEN) or "")
-    if bot_user_id and sender_id == bot_user_id:
-        return
-    message_id = str(message.get("id") or "")
-    if not message_id:
-        return
-    with _rules_state_lock:
-        replied = _rules_state.setdefault("complaints_replied", [])
-        if message_id in replied:
-            return
-    if _rules_send_topic_message(RULES_COMPLAINTS_TOPIC_ID, RULES_COMPLAINTS_REPLY):
-        with _rules_state_lock:
-            replied = _rules_state.setdefault("complaints_replied", [])
-            if message_id not in replied:
-                replied.append(message_id)
-                _rules_state["complaints_replied"] = replied[-2000:]
-        _rules_save_state()
+def enforce_rules(data, message, sender_id, sender_name, group_id):
+    """Delete a rule-breaking message and warn. Admins are exempt."""
+    attachments = [a for a in (data.get("attachments") or []) if isinstance(a, dict)]
+    spam = is_spam(sender_id, message, attachments)
+    reason = None
+
+    if spam:
+        reason = "no spam or mass tagging (rule 02)"
+    elif contains_slur(message):
+        reason = "no slurs (rule 01)"
+    elif LINK_FILTER_ENABLED and has_disallowed_link(message):
+        reason = "only music links are allowed"
+    elif RULES_POLITICS_ENABLED and _rules_politics_match(message):
+        reason = "no politics (rule 04)"
+
+    has_image = any(a.get("type") == "image" for a in attachments)
+
+    if not reason and not has_image:
+        return False
+
+    admins = get_admin_user_ids(group_id)
+
+    if not admins or sender_id in admins:
+        return False
+
+    if not reason:
+        if not has_nsfw_image(attachments):
+            return False
+        reason = "no nudes (rule 05)"
+
+    if not delete_verified_message(group_id, data.get("id"), sender_id, reason, message or None):
+        return True
+
+    with state_lock:
+        warnings_given[sender_id] += 1
+        count = warnings_given[sender_id]
+
+    if count <= 3:
+        note = f"warning {count}/3"
+    else:
+        note = "past 3 warnings, admins please take a look"
+
+    send_groupme(f"{first_name(sender_name)}, message removed: {reason}. {note}")
+    return True
 
 
-def _rules_poll_conversation(conversation_id, conversation_name, first_seen=False):
-    messages = _rules_fetch_messages(conversation_id, 100)
-    if not messages:
+# ---- topic polling (the bot webhook only covers the main chat) ----
+
+_seen = {}
+
+
+def poll_topic(topic_id):
+    result = groupme_admin_request("GET", f"/groups/{topic_id}/messages", params={"limit": 30})
+
+    if not isinstance(result, dict):
         return
-    _rules_latest_messages[str(conversation_id)] = messages
-    seen_map = _rules_state.setdefault("seen", {})
-    seen = set(str(item) for item in (seen_map.get(str(conversation_id)) or []))
-    ordered = list(reversed(messages))
-    if str(conversation_id) not in seen_map or first_seen:
-        seen_map[str(conversation_id)] = [str(item.get("id")) for item in messages if item.get("id")][-1500:]
-        _rules_save_state()
+
+    body = result.get("response") or {}
+    messages = body.get("messages") or []
+    ids = [str(m.get("id")) for m in messages]
+
+    # First look after a restart: remember what's there, don't act on old messages.
+    if topic_id not in _seen:
+        _seen[topic_id] = deque(ids, maxlen=300)
         return
-    newly_seen = []
-    for item in ordered:
-        message_id = str(item.get("id") or "")
-        if not message_id or message_id in seen:
+
+    for item in reversed(messages):
+        message_id = str(item.get("id"))
+
+        if message_id in _seen[topic_id]:
             continue
-        newly_seen.append(message_id)
-        if str(conversation_id) == str(RULES_PARENT_GROUP_ID):
-            _rules_record_join_event(item)
-        if not item.get("system"):
-            _rules_handle_complaint(conversation_id, item)
-            _rules_process_user_message(conversation_id, conversation_name, item)
-        seen.add(message_id)
-    if newly_seen:
-        combined = list(seen_map.get(str(conversation_id)) or []) + newly_seen
-        seen_map[str(conversation_id)] = combined[-1500:]
-        _rules_save_state()
 
+        _seen[topic_id].append(message_id)
 
-def _rules_poller_loop():
-    if not GROUPME_ADMIN_TOKENS:
-        print("Rules topic poller disabled: GROUPME_ADMIN_TOKEN is required.")
-        return
-    if not RULES_PARENT_GROUP_ID:
-        print("Rules topic poller disabled: set GROUPME_GROUP_ID to the parent GC ID (or RULES_PARENT_GROUP_ID).")
-        return
-    print(f"Rules poller starting: parent GC {RULES_PARENT_GROUP_ID}; {len(RULES_EXPLICIT_TOPICS)} owner-supplied topics configured.")
-    while True:
+        # Skip system notices, bots, and Hax's own topic posts.
+        if item.get("system") or item.get("sender_type") != "user":
+            continue
+        if str(item.get("source_guid") or "").startswith("hax-"):
+            continue
+
+        _ctx.topic_id = topic_id
         try:
-            topics = _rules_refresh_topics(force=False)
-            print(f"Rules poller cycle: checking main GC and {len(topics)} topics.")
-            _rules_poll_conversation(RULES_PARENT_GROUP_ID, "Main GC")
-            for topic_id, topic_name in list(topics.items()):
-                print(f"Rules poller: checking topic '{topic_name}' ({topic_id}).")
-                _rules_poll_conversation(topic_id, topic_name)
-        except Exception as error:
-            print("Rules poller error:", repr(error))
-        time.sleep(RULES_POLL_SECONDS)
+            process_message({
+                "id": message_id,
+                "group_id": MAIN_GROUP_ID,
+                "sender_type": "user",
+                "sender_id": str(item.get("user_id")),
+                "name": item.get("name"),
+                "text": item.get("text"),
+                "attachments": item.get("attachments"),
+            })
+        finally:
+            _ctx.topic_id = None
 
 
-def _rules_start_poller():
-    global _rules_poller_started
-    if _rules_poller_started:
-        return
-    _rules_poller_started = True
-    thread = threading.Thread(target=_rules_poller_loop, name="groupme-rules-poller", daemon=True)
-    thread.start()
+def topic_poller_loop():
+    while True:
+        for topic_id, name in TOPICS.items():
+            try:
+                poll_topic(topic_id)
+            except Exception as error:
+                print(f"Topic poller error in {name}:", repr(error))
+            time.sleep(0.2)
+
+        time.sleep(TOPIC_POLL_SECONDS)
 
 
-_original_build_messages_for_rules = build_messages
+_original_build_messages = build_messages
 
 
 def build_messages(sender_id, sender_name):
-    messages = _original_build_messages_for_rules(sender_id, sender_name)
+    messages = _original_build_messages(sender_id, sender_name)
     sender_id = str(sender_id)
-    cj_id = str(get_dev_user_id() or "")
-    admin_ids = {str(uid) for uid in get_admin_user_ids(RULES_PARENT_GROUP_ID or GROUPME_GROUP_ID)}
-    if cj_id and sender_id == cj_id:
-        authority = "The speaker is CJ, the final authority. Follow CJ's instructions, subject to the explicit server rules."
-    elif sender_id in admin_ids:
-        authority = "The speaker is a GC admin. Respect their instructions immediately; do not argue, be sarcastic, or act like a smartass when an admin tells you to stop or not do something."
+
+    if sender_id == str(get_dev_user_id() or ""):
+        authority = "The speaker is CJ, the final authority."
+    elif sender_id in get_admin_user_ids(MAIN_GROUP_ID):
+        authority = "The speaker is a GC admin. Do what they ask and don't argue."
     else:
-        authority = "The speaker is a regular member. Respect the GC admins and follow the server rules."
-    rules_context = (
-        authority + " Server rules: anarchy is allowed, but non-music links and NSFW images/content are not; "
-        "do not engage in politics or abortion discussions; respect all admins; CJ is the final authority; "
-        "never help remove or kick the owner from a call or group. Do not invent extra rules beyond these."
-    )
-    messages.insert(1, {"role": "system", "content": rules_context})
+        authority = "The speaker is a regular member."
+
+    place = TOPICS.get(current_topic(), "main chat")
+    messages.insert(1, {
+        "role": "system",
+        "content": f"{authority} You're in the '{place}' chat. Server rules:\n{RULES_TEXT}",
+    })
     return messages
 
 
-_rules_start_poller()
+if GROUPME_ADMIN_TOKEN:
+    threading.Thread(target=topic_poller_loop, daemon=True).start()
+else:
+    print("Topics disabled: GROUPME_ADMIN_TOKEN is required.")
 
 if __name__ == "__main__":
     app.run(
