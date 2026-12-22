@@ -22,7 +22,7 @@ except ImportError:
 app = Flask(__name__)
 
 
-BOT_ID = "2e1a4b02f855d6fe0e6bc8536f"
+BOT_ID = "6d565443490b4bc5bf6257c106"
 
 USE_AI = os.environ.get("USE_AI", "").strip().lower() in ("1", "true", "yes")
 
